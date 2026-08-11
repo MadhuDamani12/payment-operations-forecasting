@@ -1,0 +1,756 @@
+---
+title: "Payment Operations Intelligence"
+subtitle: "Forecasting Daily FPX Transaction Demand"
+author: "Madhu Rajesh Damani"
+date: '`r format(Sys.Date(), "%B %d, %Y")`'
+output:
+  pdf_document:
+    number_sections: false
+    toc: false
+geometry: margin=0.8in
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 8,
+  fig.height = 4.5,
+  cache = FALSE
+)
+
+suppressPackageStartupMessages({
+  library(TSA)
+  library(ggplot2)
+  library(dplyr)
+  library(forecast)
+  library(tseries)
+  library(readxl)
+  library(tidyr)
+  library(lubridate)
+  library(scales)
+  library(xgboost)
+})
+
+set.seed(123)
+```
+
+# Payment Operations Forecasting
+
+## Business Context
+
+The dataset contains daily transactions processed through **Financial Process Exchange (FPX)**, Malaysia's online bank-transfer payment gateway. FPX enables individuals and businesses to make digital payments directly through participating bank accounts. The public dataset contains daily transaction **volume** and **value** for business-to-consumer (`B2C`), business-to-business (`B2B`), and combined (`both`) transactions.
+
+This project uses the combined category (`model = "both"`) and models **daily transaction volume**, defined as the total number of FPX transactions processed each day. The business objective is to forecast near-term payment demand and evaluate how the forecasts can support payment-processing capacity planning, operational monitoring, and resource allocation.
+
+**Data source:** https://data.gov.my/data-catalogue/trnsc_daily_fpx
+
+## Data Preparation
+
+```{r q2-data-preparation}
+# Read the public data snapshot included with the repository.
+fpx_raw <- read_excel("../data/trnsc_daily_fpx.xlsx")
+
+# Keep the combined B2B + B2C series so that each date appears once.
+fpx <- fpx_raw %>%
+  filter(model == "both") %>%
+  transmute(
+    date = as.Date(date),
+    volume = as.numeric(volume)
+  ) %>%
+  arrange(date)
+
+# Create a complete calendar-day sequence.
+all_dates <- tibble(
+  date = seq(min(fpx$date), max(fpx$date), by = "day")
+)
+
+fpx_complete <- all_dates %>%
+  left_join(fpx, by = "date") %>%
+  arrange(date)
+
+# Identify dates absent from the source data.
+missing_dates <- fpx_complete %>%
+  filter(is.na(volume)) %>%
+  pull(date)
+
+missing_dates
+
+# Impute each missing day using the average volume from the same weekday
+# one week before and one week after. This preserves weekly seasonality.
+for (d in missing_dates) {
+  previous_same_weekday <- fpx_complete %>%
+    filter(date == d - 7) %>%
+    pull(volume)
+
+  next_same_weekday <- fpx_complete %>%
+    filter(date == d + 7) %>%
+    pull(volume)
+
+  fpx_complete$volume[fpx_complete$date == d] <- mean(
+    c(previous_same_weekday, next_same_weekday),
+    na.rm = TRUE
+  )
+}
+
+# Final data-quality checks.
+stopifnot(sum(is.na(fpx_complete$volume)) == 0)
+stopifnot(sum(duplicated(fpx_complete$date)) == 0)
+
+T <- nrow(fpx_complete)
+T
+range(fpx_complete$date)
+```
+
+Two dates were absent from the source data. They were inserted to preserve an equally spaced daily series. Each missing volume was estimated using the average volume from the same weekday one week before and one week after. Zero was not used because it would incorrectly imply that no FPX transactions occurred on those dates.
+
+```{r q2-plot}
+ggplot(fpx_complete, aes(x = date, y = volume)) +
+  geom_line(linewidth = 0.35) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Daily FPX Transaction Volume",
+    subtitle = "Combined B2B and B2C transactions",
+    x = "Date",
+    y = "Number of transactions",
+    caption = paste("Sample size:", T, "daily observations")
+  ) +
+  theme_minimal()
+```
+
+The final time series contains `r T` daily observations from `r format(min(fpx_complete$date), "%B %d, %Y")` through `r format(max(fpx_complete$date), "%B %d, %Y")`. The plot shows substantial long-term growth, recurring short-run variation, and several unusually high or low days.
+
+## SARIMA Model Development
+
+### Training and testing split
+
+```{r q3-split}
+# Preserve chronological order: the final 10 days are the test set.
+train_data <- fpx_complete %>% slice_head(n = T - 10)
+test_data  <- fpx_complete %>% slice_tail(n = 10)
+
+# Daily data with a recurring 7-day weekly cycle.
+train_ts <- ts(train_data$volume, frequency = 7)
+
+length(train_ts)
+nrow(test_data)
+```
+
+### 1. Transformation
+
+The original series grows substantially over time, and the size of the fluctuations increases as the level rises. A natural-log transformation is used to stabilize the variance and reduce the influence of extremely large observations.
+
+```{r q3-transformation}
+log_train_ts <- log(train_ts)
+
+par(mfrow = c(2, 1))
+plot(
+  train_ts,
+  type = "l",
+  main = "Original Daily FPX Transaction Volume",
+  xlab = "Time",
+  ylab = "Transaction Volume"
+)
+plot(
+  log_train_ts,
+  type = "l",
+  main = "Log-Transformed Daily FPX Transaction Volume",
+  xlab = "Time",
+  ylab = "Log Transaction Volume"
+)
+par(mfrow = c(1, 1))
+```
+
+The log transformation makes the spread more stable, although a long-run increase and strong weekly dependence remain visible.
+
+### 2. ADF test on the transformed series
+
+The Augmented Dickey-Fuller test uses the null hypothesis that the series has a unit root and is non-stationary.
+
+```{r q3-adf-log}
+adf_log <- adf.test(log_train_ts)
+adf_log
+```
+
+The ADF p-value is `r format.pval(adf_log$p.value, digits = 3)`. Because it is below 0.05, the unit-root null hypothesis is rejected. The test does not find a regular unit root in the logged series. However, the time plot still displays a deterministic long-run trend, so trend removal is investigated as required by the project procedure.
+
+### 3--4. Remove the deterministic trend and check its residuals
+
+```{r q3-detrend}
+time_index <- seq_along(log_train_ts)
+
+trend_model <- lm(as.numeric(log_train_ts) ~ time_index)
+summary(trend_model)
+
+# Residuals are deviations from the fitted long-run linear trend.
+detrended_ts <- ts(residuals(trend_model), frequency = 7)
+
+plot(
+  detrended_ts,
+  type = "l",
+  main = "Logged FPX Volume After Removing a Linear Trend",
+  xlab = "Time",
+  ylab = "Detrended residual"
+)
+
+adf_detrended <- adf.test(detrended_ts)
+adf_detrended
+
+acf(
+  detrended_ts,
+  lag.max = 35,
+  main = "ACF of Detrended Log FPX Volume"
+)
+```
+
+The detrended residual ADF p-value is `r format.pval(adf_detrended$p.value, digits = 3)`, so the residuals do not provide evidence of a regular random walk. However, the residual ACF still shows strong dependence at weekly lags, indicating that important seasonal autocorrelation remains. Therefore, weekly seasonal differencing is investigated.
+
+### 5. Seasonal differencing and another ADF test
+
+A weekly seasonal difference compares each day with the same weekday one week earlier:
+
+$$
+W_t = \log(Y_t)-\log(Y_{t-7}).
+$$
+
+```{r q3-seasonal-difference}
+seasonal_diff_ts <- diff(log_train_ts, lag = 7, differences = 1)
+
+plot(
+  seasonal_diff_ts,
+  type = "l",
+  main = "Weekly Seasonally Differenced Log FPX Volume",
+  xlab = "Time",
+  ylab = "Difference from the same weekday last week"
+)
+
+adf_seasonal_diff <- adf.test(seasonal_diff_ts)
+adf_seasonal_diff
+```
+
+The ADF p-value after weekly differencing is `r format.pval(adf_seasonal_diff$p.value, digits = 3)`. Thus, the seasonally differenced series is treated as stationary, establishing the differencing orders $d=0$ and $D=1$, with seasonal period $S=7$.
+
+### 6. ACF, PACF, and EACF
+
+```{r q3-correlation-diagnostics}
+par(mfrow = c(2, 1))
+acf(
+  seasonal_diff_ts,
+  lag.max = 35,
+  main = "ACF of Seasonally Differenced Log FPX Volume"
+)
+pacf(
+  seasonal_diff_ts,
+  lag.max = 35,
+  main = "PACF of Seasonally Differenced Log FPX Volume"
+)
+par(mfrow = c(1, 1))
+
+eacf(seasonal_diff_ts)
+```
+
+The ACF and PACF indicate short-run dependence in the first few daily lags and a remaining seasonal effect near lag 7. The EACF does not produce one perfectly clean low-order triangle, so a controlled grid of plausible low-order SARIMA models is compared. This avoids selecting a model from one diagnostic alone.
+
+### 7. AIC/BIC model selection
+
+The ACF, PACF, and EACF suggest several plausible low-to-moderate non-seasonal AR and MA orders, together with a weekly seasonal MA component. A focused candidate set is therefore compared rather than fitting hundreds of high-order combinations. Every candidate uses $d=0$, $D=1$, and $S=7$, and is estimated directly on the logged training series.
+
+```{r q3-model-grid}
+candidate_orders <- tibble::tribble(
+  ~p, ~q, ~P, ~Q,
+   1,  1,  0,  1,
+   2,  1,  0,  1,
+   2,  2,  0,  1,
+   3,  1,  0,  1,
+   3,  2,  0,  1,
+   3,  4,  0,  1,
+   4,  4,  0,  1,
+   1,  3,  0,  1,
+   3,  4,  1,  1,
+   3,  4,  0,  2,
+   2,  2,  1,  1,
+   3,  2,  1,  1
+)
+
+candidate_models <- list()
+candidate_results <- tibble()
+
+for (i in seq_len(nrow(candidate_orders))) {
+  p_i <- candidate_orders$p[i]
+  q_i <- candidate_orders$q[i]
+  P_i <- candidate_orders$P[i]
+  Q_i <- candidate_orders$Q[i]
+
+  model_name <- sprintf(
+    "ARIMA(%d,0,%d)(%d,1,%d)[7]",
+    p_i, q_i, P_i, Q_i
+  )
+
+  fitted_model <- tryCatch(
+    Arima(
+      log_train_ts,
+      order = c(p_i, 0, q_i),
+      seasonal = list(order = c(P_i, 1, Q_i), period = 7),
+      include.constant = FALSE,
+      method = "ML"
+    ),
+    error = function(e) NULL
+  )
+
+  if (!is.null(fitted_model)) {
+    model_df <- length(coef(fitted_model))
+
+    lb <- Box.test(
+      residuals(fitted_model),
+      lag = 28,
+      type = "Ljung-Box",
+      fitdf = model_df
+    )
+
+    candidate_models[[model_name]] <- fitted_model
+
+    candidate_results <- bind_rows(
+      candidate_results,
+      tibble(
+        Model = model_name,
+        p = p_i,
+        d = 0,
+        q = q_i,
+        P = P_i,
+        D = 1,
+        Q = Q_i,
+        S = 7,
+        AIC = AIC(fitted_model),
+        BIC = BIC(fitted_model),
+        Ljung_Box_p = lb$p.value
+      )
+    )
+  }
+}
+
+candidate_results <- candidate_results %>% arrange(BIC)
+candidate_results
+```
+
+The final model is selected primarily by BIC, while residual diagnostics are used to assess adequacy. A residual test is not used as an automatic gate because none of the plausible models completely removes autocorrelation. Increasing the orders indefinitely would risk overfitting without guaranteeing meaningful forecast improvement.
+
+```{r q3-final-selection}
+selected_row <- candidate_results %>% slice(1)
+
+final_model_name <- selected_row$Model
+final_model <- candidate_models[[final_model_name]]
+final_orders <- arimaorder(final_model)
+
+final_ljung_box <- Box.test(
+  residuals(final_model),
+  lag = 28,
+  type = "Ljung-Box",
+  fitdf = length(coef(final_model))
+)
+
+cat("Selected model:", final_model_name, "\n")
+selected_row
+summary(final_model)
+checkresiduals(final_model, lag = 28)
+```
+
+Although this model has the lowest BIC among the candidates, its Ljung--Box p-value is `r format.pval(final_ljung_box$p.value, digits = 3)`, which is below 0.05. Therefore, some serial dependence remains in the residuals. This limitation likely reflects omitted holidays, festivals, operational disruptions, structural changes, and unusual transaction shocks that are not represented in a pure SARIMA model.
+
+### 8. Final model orders
+
+The selected specification is **`r final_model_name`**. Therefore, the final orders are:
+
+$$
+p=`r final_orders["p"]`,\quad d=`r final_orders["d"]`,\quad q=`r final_orders["q"]`,
+$$
+
+$$
+P=`r final_orders["P"]`,\quad D=`r final_orders["D"]`,\quad Q=`r final_orders["Q"]`,\quad S=`r final_orders["Frequency"]`.
+$$
+
+The model was selected using the lowest BIC among the focused candidate set. Its residuals are not perfectly white noise, so this limitation is retained explicitly rather than hidden by further increasing model complexity.
+
+## Final Model Specification
+
+Let $L_t=\log(Y_t)$, where $Y_t$ is daily FPX transaction volume. Because the final model contains one weekly seasonal difference, define
+
+$$
+W_t=(1-B^7)L_t=L_t-L_{t-7}.
+$$
+
+The fitted SARIMA model can be written generally as
+
+$$
+\Phi(B^7)\,\phi(B)\,W_t=\Theta(B^7)\,\theta(B)\,\varepsilon_t,
+$$
+
+where $\phi(B)$ and $\theta(B)$ are the non-seasonal AR and MA polynomials and $\Phi(B^7)$ and $\Theta(B^7)$ are the weekly seasonal polynomials.
+
+```{r q4-model-equation}
+# Estimated coefficients and standard errors.
+coef_table <- data.frame(
+  Coefficient = names(coef(final_model)),
+  Estimate = as.numeric(coef(final_model)),
+  Std_Error = sqrt(diag(vcov(final_model)))
+) %>%
+  mutate(
+    z_value = Estimate / Std_Error,
+    p_value = 2 * pnorm(-abs(z_value))
+  )
+
+coef_table
+```
+
+For the selected $\operatorname{ARIMA}(3,0,4)(0,1,1)_7$ model, the fitted equation is
+
+$$
+(1-0.4810B+0.5268B^2-0.7842B^3)(1-B^7)L_t
+=
+(1+0.3860B+0.6028B^2-0.0722B^3-0.2864B^4)
+(1-0.9392B^7)\varepsilon_t.
+$$
+
+The signs follow the standard ARIMA polynomial convention: AR terms appear in $1-\phi_1B-\cdots$, while MA terms appear in $1+\theta_1B+\cdots$. The coefficient table above provides the full-precision estimates and standard errors.
+
+## Model Interpretation and Business Use
+
+### Coefficient significance
+
+A coefficient is treated as statistically significant at the 5% level when its approximate two-sided p-value is below 0.05.
+
+```{r q5-significance}
+coef_table <- coef_table %>%
+  mutate(Significant_5pct = p_value < 0.05)
+
+coef_table
+```
+
+Significant AR coefficients indicate that recent daily payment behavior provides direct information about the current day after controlling for the other model terms. Significant MA coefficients indicate that recent forecast errors help correct the current forecast. Significant seasonal coefficients indicate that unexplained behavior from the corresponding weekday in prior weeks remains informative.
+
+The model is reasonable for this business setting because digital-payment activity has strong temporal dependence and a clear seven-day operating cycle. However, the significant Ljung--Box result shows that the model does not capture every systematic pattern. A pure SARIMA model does not explicitly know about public holidays, festivals, payday periods, campaigns, outages, or policy changes. Large residuals may therefore represent genuine event-driven behavior rather than data errors.
+
+The forecasts can support the following business decisions:
+
+- setting daily payment-processing capacity and safety buffers;
+- anticipating high-volume periods and operational workload;
+- identifying actual volumes outside the forecast interval for investigation;
+- scheduling reconciliation, monitoring, and support resources;
+- comparing fixed-capacity planning with forecast-driven capacity planning.
+
+## Ten-Day SARIMA Forecast
+
+The selected model is fitted on logged volume. A direct exponential transformation produces a median forecast on the original scale. To estimate the expected mean transaction volume, the point forecasts are adjusted using the log-normal correction $\exp(\hat{L}_{t+h}+\frac{1}{2}\widehat{\mathrm{Var}}(e_{t+h}))$. Prediction-interval bounds are exponentiated directly.
+
+```{r q6-forecast}
+# Ten-day SARIMA forecast on the held-out test period
+sarima_fc_log <- forecast(
+  final_model,
+  h = nrow(test_data),
+  level = c(80, 95)
+)
+
+# Recover the forecast standard error from the 95% interval
+# because this forecast object does not contain a numeric $se field
+sarima_se_log <- (
+  sarima_fc_log$upper[, "95%"] -
+  sarima_fc_log$lower[, "95%"]
+) / (2 * qnorm(0.975))
+
+# Bias-adjusted point forecasts converted from log scale
+# back to daily transaction volume
+sarima_point <- as.numeric(
+  exp(sarima_fc_log$mean + 0.5 * sarima_se_log^2)
+)
+
+# Convert forecast intervals back to transaction counts
+sarima_lower80 <- as.numeric(
+  exp(sarima_fc_log$lower[, "80%"])
+)
+
+sarima_upper80 <- as.numeric(
+  exp(sarima_fc_log$upper[, "80%"])
+)
+
+sarima_lower95 <- as.numeric(
+  exp(sarima_fc_log$lower[, "95%"])
+)
+
+sarima_upper95 <- as.numeric(
+  exp(sarima_fc_log$upper[, "95%"])
+)
+
+# Calculate test-set RMSE
+sarima_rmse <- sqrt(
+  mean((test_data$volume - sarima_point)^2)
+)
+
+# Create forecast-results table
+sarima_test_results <- tibble(
+  date = test_data$date,
+  actual = test_data$volume,
+  forecast = sarima_point,
+  lower_80 = sarima_lower80,
+  upper_80 = sarima_upper80,
+  lower_95 = sarima_lower95,
+  upper_95 = sarima_upper95
+)
+
+sarima_test_results
+sarima_rmse
+```
+
+The SARIMA model was estimated using logarithmic transaction volume. Forecasts and prediction intervals were converted back to the original transaction-count scale using the exponential function. A log-normal bias adjustment was applied to the point forecasts because directly exponentiating a forecast on the logarithmic scale produces a median rather than an estimated conditional mean. The test-set RMSE measures the typical forecast error in daily transactions, while giving greater weight to unusually large errors.
+
+## Forecast Evaluation
+
+### Fitted values
+
+```{r q7-fitted-values}
+# One-step fitted values, transformed back to transaction counts.
+sarima_fitted <- as.numeric(exp(fitted(final_model) + 0.5 * final_model$sigma2))
+
+fitted_df <- tibble(
+  date = train_data$date,
+  actual = train_data$volume,
+  fitted = sarima_fitted
+) %>%
+  filter(is.finite(fitted))
+
+ggplot(fitted_df, aes(x = date)) +
+  geom_line(aes(y = actual, linetype = "Actual"), linewidth = 0.35) +
+  geom_line(aes(y = fitted, linetype = "Fitted"), linewidth = 0.45) +
+  scale_y_continuous(labels = comma) +
+  scale_linetype_manual(values = c("Actual" = "solid", "Fitted" = "dashed")) +
+  labs(
+    title = "SARIMA Fitted Values versus Actual FPX Volume",
+    x = "Date",
+    y = "Daily transactions",
+    linetype = NULL
+  ) +
+  theme_minimal()
+```
+
+### Forecast intervals on the raw data
+
+```{r q7-interval-plot}
+plot_history <- fpx_complete %>%
+  filter(date >= min(test_data$date) - 60)
+
+ggplot() +
+  geom_line(
+    data = plot_history,
+    aes(x = date, y = volume),
+    linewidth = 0.45
+  ) +
+  geom_ribbon(
+    data = sarima_test_results,
+    aes(x = date, ymin = lower_95, ymax = upper_95),
+    alpha = 0.18
+  ) +
+  geom_ribbon(
+    data = sarima_test_results,
+    aes(x = date, ymin = lower_80, ymax = upper_80),
+    alpha = 0.28
+  ) +
+  geom_line(
+    data = sarima_test_results,
+    aes(x = date, y = forecast),
+    linewidth = 0.8,
+    linetype = "dashed"
+  ) +
+  geom_point(
+    data = sarima_test_results,
+    aes(x = date, y = actual),
+    size = 1.5
+  ) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Ten-Day SARIMA Forecast with 80% and 95% Intervals",
+    subtitle = "Raw daily FPX transaction volume",
+    x = "Date",
+    y = "Daily transactions"
+  ) +
+  theme_minimal()
+```
+
+Model fit is evaluated using several pieces of evidence: AIC/BIC, residual diagnostics, visual agreement between fitted and actual values, and held-out RMSE. The model captures long-term level and weekly dependence, but isolated holiday or event-driven spikes may remain difficult to predict without external calendar variables. Because the holdout contains only ten days, the reported accuracy may be sensitive to unusual events in this short period. A production system should supplement this test with rolling-origin validation across multiple historical windows.
+
+## XGBoost Benchmark and Model Comparison
+
+XGBoost is used as the comparison model. It does not require stationarity in the same way as ARIMA. Instead, the time-series structure is represented through lagged values, rolling statistics, and calendar features.
+
+### Feature engineering
+
+All lag and rolling features use only information available before the target date.
+
+```{r q8-feature-functions}
+make_calendar_features <- function(date_value) {
+  data.frame(
+    dow = wday(date_value, week_start = 1),
+    month = month(date_value),
+    is_weekend = as.integer(wday(date_value, week_start = 1) >= 6),
+    is_month_start = as.integer(mday(date_value) <= 3),
+    is_month_end = as.integer(date_value == ceiling_date(date_value, "month") - days(1)),
+    is_quarter_end = as.integer(
+      month(date_value) %in% c(3, 6, 9, 12) &
+        date_value == ceiling_date(date_value, "month") - days(1)
+    )
+  )
+}
+
+build_xgb_row <- function(history_log, target_date) {
+  n <- length(history_log)
+
+  stopifnot(n >= 28)
+
+  lag_values <- c(
+    lag1 = history_log[n],
+    lag2 = history_log[n - 1],
+    lag7 = history_log[n - 6],
+    lag14 = history_log[n - 13],
+    lag28 = history_log[n - 27]
+  )
+
+  rolling_values <- c(
+    roll7 = mean(tail(history_log, 7)),
+    roll14 = mean(tail(history_log, 14)),
+    roll28 = mean(tail(history_log, 28)),
+    sd7 = sd(tail(history_log, 7)),
+    sd28 = sd(tail(history_log, 28))
+  )
+
+  calendar_values <- make_calendar_features(target_date)
+
+  cbind(
+    as.data.frame(as.list(lag_values)),
+    as.data.frame(as.list(rolling_values)),
+    calendar_values
+  )
+}
+
+# Build the supervised training table.
+xgb_rows <- list()
+
+for (i in 29:nrow(train_data)) {
+  history <- log(train_data$volume[1:(i - 1)])
+  predictors <- build_xgb_row(history, train_data$date[i])
+
+  xgb_rows[[length(xgb_rows) + 1]] <- cbind(
+    target_log = log(train_data$volume[i]),
+    predictors
+  )
+}
+
+xgb_train_df <- bind_rows(xgb_rows)
+
+x_train <- as.matrix(xgb_train_df %>% select(-target_log))
+y_train <- xgb_train_df$target_log
+```
+
+### Fit XGBoost
+
+```{r q8-fit-xgboost}
+xgb_model <- xgboost(
+  data = x_train,
+  label = y_train,
+  objective = "reg:squarederror",
+  nthread = 1,
+  nrounds = 500,
+  max_depth = 4,
+  eta = 0.03,
+  subsample = 0.85,
+  colsample_bytree = 0.85,
+  min_child_weight = 5,
+  verbose = 0
+)
+```
+
+### Recursive ten-day forecast
+
+A recursive forecast is used so that predictions for later test days rely on prior predictions rather than future actual values.
+
+```{r q8-recursive-forecast}
+history_log <- log(train_data$volume)
+xgb_forecast_log <- numeric(nrow(test_data))
+
+for (i in seq_len(nrow(test_data))) {
+  new_row <- build_xgb_row(history_log, test_data$date[i])
+  new_matrix <- as.matrix(new_row)
+
+  prediction_log <- predict(xgb_model, new_matrix)
+  xgb_forecast_log[i] <- prediction_log
+
+  # Append the prediction for use in the next forecast step.
+  history_log <- c(history_log, prediction_log)
+}
+
+# Estimate log-scale residual variance from the training fit and apply
+# the same log-normal mean correction used for SARIMA.
+xgb_train_fitted_log <- predict(xgb_model, x_train)
+xgb_log_resid_var <- mean((y_train - xgb_train_fitted_log)^2)
+
+xgb_forecast <- exp(xgb_forecast_log + 0.5 * xgb_log_resid_var)
+xgb_rmse <- sqrt(mean((test_data$volume - xgb_forecast)^2))
+
+xgb_test_results <- tibble(
+  date = test_data$date,
+  actual = test_data$volume,
+  forecast = xgb_forecast
+)
+
+xgb_test_results
+xgb_rmse
+```
+
+The XGBoost test-set RMSE is **`r comma(round(xgb_rmse))` transactions**.
+
+### XGBoost fitted values
+
+```{r q8-fitted-plot}
+xgb_fitted_log <- xgb_train_fitted_log
+
+xgb_fitted_df <- tibble(
+  date = train_data$date[29:nrow(train_data)],
+  actual = train_data$volume[29:nrow(train_data)],
+  fitted = exp(xgb_fitted_log + 0.5 * xgb_log_resid_var)
+)
+
+ggplot(xgb_fitted_df, aes(x = date)) +
+  geom_line(aes(y = actual, linetype = "Actual"), linewidth = 0.35) +
+  geom_line(aes(y = fitted, linetype = "XGBoost fitted"), linewidth = 0.45) +
+  scale_y_continuous(labels = comma) +
+  scale_linetype_manual(
+    values = c("Actual" = "solid", "XGBoost fitted" = "dashed")
+  ) +
+  labs(
+    title = "XGBoost Fitted Values versus Actual FPX Volume",
+    x = "Date",
+    y = "Daily transactions",
+    linetype = NULL
+  ) +
+  theme_minimal()
+```
+
+### Model comparison
+
+```{r q8-model-comparison}
+model_accuracy <- tibble(
+  Model = c("SARIMA", "XGBoost"),
+  RMSE = c(sarima_rmse, xgb_rmse)
+) %>%
+  arrange(RMSE)
+
+model_accuracy
+
+rmse_improvement_pct <-
+  (max(model_accuracy$RMSE) - min(model_accuracy$RMSE)) /
+  max(model_accuracy$RMSE) * 100
+
+rmse_improvement_pct
+```
+
+The lower-RMSE model is **`r model_accuracy$Model[1]`**. Its RMSE is approximately **`r round(rmse_improvement_pct, 1)`% lower** than the competing model on the ten-day test set.
+
+Based on the ten-day holdout period, **`r model_accuracy$Model[1]`** is the preferred model because it has the lower RMSE. SARIMA is comparatively fast to estimate, interpretable through autoregressive and seasonal terms, and naturally provides prediction intervals. XGBoost is more flexible because it can incorporate nonlinear lag relationships and calendar features, but it requires explicit feature engineering and does not automatically provide statistically grounded prediction intervals. With richer holiday, economic, promotional, and operational predictors, XGBoost could become more competitive. Because this comparison uses only a ten-day holdout, a production decision should also use rolling-origin validation across several forecast windows.
